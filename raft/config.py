@@ -12,6 +12,7 @@ class Config:
     election_timeout: tuple[float, float] # диапозон когда стоит проводить выборы
     heartbeat_interval: float # heartbeat
     rpc_timeout: float
+    client_timeout: float
     log_level: str = "INFO"
 
 def parse_args(argv: list[str] | None = None) -> Config:
@@ -27,6 +28,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
                         metavar=("MIN_MS", "MAX_MS"), help="Временной диапозон выбора лидера")
     parser.add_argument("--heartbeat", type=int, default=50, metavar="MS", help="Частота проверки связи")
     parser.add_argument("--rpc-timeout", type=int, default=100, metavar="MS", help="Через сколько решать что узел упал")
+    parser.add_argument("--client-timeout", type=int, default=2000, metavar="MS", help="Сколько ждать commit и apply клиентской команды")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING"])
 
     args = parser.parse_args(argv)
@@ -57,5 +59,6 @@ def parse_args(argv: list[str] | None = None) -> Config:
         election_timeout=(min_ms / 1000, max_ms / 1000),
         heartbeat_interval=args.heartbeat / 1000,
         rpc_timeout=args.rpc_timeout / 1000,
+        client_timeout=args.client_timeout / 1000,
         log_level=args.log_level,
     )

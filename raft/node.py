@@ -40,6 +40,7 @@ class Node:
     last_applied: int
     next_index: dict[int, int]
     match_index: dict[int, int]
+    pending_entries: dict[int, asyncio.Future[AddEntryResponse]]
 
     def __init__(self, config: Config, peerClient: HttpPeerClient) -> None:
         self.config = config
@@ -66,6 +67,7 @@ class Node:
 
         self.next_index: dict[int, int] = {}
         self.match_index: dict[int, int] = {}
+        self.pending_entries: dict[int, asyncio.Future[AddEntryResponse]] = {}
 
     def start(self) -> None:
         self.current_term = 0
@@ -80,6 +82,7 @@ class Node:
         log.debug("stopping: term %d, %s", self.current_term, self.role)
         self.cancel_election_timer()
         self.cancel_heartbeat_timer()
+        self.reject_pending_entries()
         for task in self.tasks:
             task.cancel()
 
@@ -126,12 +129,22 @@ class Node:
             return AppendEntriesResponse(
                 term=self.current_term,
                 success=False,
+                conflict_index=len(self.log) + 1,
             )
 
         if self.term_at(req.prev_log_index) != req.prev_log_term:
+            conflict_term = self.term_at(req.prev_log_index)
+            conflict_index = req.prev_log_index
+            while (
+                conflict_index > 1
+                and self.term_at(conflict_index - 1) == conflict_term
+            ):
+                conflict_index -= 1
+
             return AppendEntriesResponse(
                 term=self.current_term,
                 success=False,
+                conflict_index=conflict_index,
             )
 
         for offset, entry in enumerate(req.entries):
@@ -162,20 +175,29 @@ class Node:
             return 0
         return self.log[i - 1].term
 
-    def handle_add_entry(self, req: AddEntry):
+    async def handle_add_entry(self, req: AddEntry) -> AddEntryResponse:
         if self.role != Role.LEADER:
-            return AddEntryResponse(StatusCommand.NOT_OK)
-        
-        entry = LogEntry(
+            return AddEntryResponse(
+                StatusCommand.NOT_OK,
+                leader_id=self.leader_id,
+            )
+
+        self.log.append(LogEntry(
             term=self.current_term,
             command=req.command,
-        )
-        self.log.append(entry)
-        
-        # for peer_id in self.peers:
-        #     rpc_req = self.make_append_entries_request(peer_id)
-        #     self.spawn(self.send_append_entries(peer_id, rpc_req))
-        return AddEntryResponse(StatusCommand.OK)
+        ))
+        index = len(self.log)
+        future = self.loop.create_future()
+        self.pending_entries[index] = future
+
+        try:
+            self.check_commit()
+            return await asyncio.wait_for(
+                future,
+                timeout=self.config.client_timeout,
+            )
+        finally:
+            self.pending_entries.pop(index, None)
 
     def become_follower(self, term: int):
         if term > self.current_term:
@@ -185,6 +207,7 @@ class Node:
         if self.role == Role.LEADER:
             self.cancel_heartbeat_timer()
             self.reset_election_timer()
+            self.reject_pending_entries()
         self.role = Role.FOLLOWER
         self.votes = set()
 
@@ -296,7 +319,7 @@ class Node:
         for peer_id in self.peers:
             req = self.make_append_entries_request(peer_id)
             self.spawn(self.send_append_entries(peer_id, req))
-        log.info("send heartbeat: %s, %s", self.peers, req)
+        log.info("send heartbeat: %s", sorted(self.peers))
         self.heartbeat_timer = self.loop.call_later(self.config.heartbeat_interval,
                                                     self.send_heartbeats)
 
@@ -339,13 +362,17 @@ class Node:
             self.check_commit()
             return
 
-        self.next_index[peer_id] = max(
-            1,
-            self.next_index[peer_id] - 1,
-        )
-
-        retry_req = self.make_append_entries_request(peer_id)
-        self.spawn(self.send_append_entries(peer_id, retry_req))
+        if resp.conflict_index is not None:
+            self.next_index[peer_id] = min(
+                self.next_index[peer_id],
+                max(1, resp.conflict_index),
+            )
+        else:
+            self.next_index[peer_id] = max(
+                1,
+                self.next_index[peer_id] - 1,
+            )
+        # Следующий запрос отправит регулярный heartbeat с новым next_index.
 
     def check_commit(self) -> None:
         cluster_size = len(self.peers) + 1
@@ -380,6 +407,25 @@ class Node:
                 entry.term,
                 entry.command,
             )
+
+            future = self.pending_entries.pop(self.last_applied, None)
+            if future is not None and not future.done():
+                future.set_result(AddEntryResponse(
+                    StatusCommand.OK,
+                    index=self.last_applied,
+                ))
+
+    def reject_pending_entries(self) -> None:
+        pending_entries = self.pending_entries
+        self.pending_entries = {}
+
+        for index, future in pending_entries.items():
+            if not future.done():
+                future.set_result(AddEntryResponse(
+                    StatusCommand.NOT_OK,
+                    index=index,
+                    leader_id=self.leader_id,
+                ))
 
     def status(self):
         return Status(term=self.current_term, leader_id=self.leader_id, role=self.role)

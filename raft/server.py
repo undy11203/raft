@@ -47,7 +47,13 @@ class HttpServer:
 
     async def add_entry(self, request: web.Request) -> web.Response:
         req = await self.read_message(request, AddEntry)
-        return web.json_response(asdict(self.node.handle_add_entry(req)))
+        try:
+            response = await self.node.handle_add_entry(req)
+        except TimeoutError as e:
+            raise web.HTTPGatewayTimeout(
+                text="command replication timeout",
+            ) from e
+        return web.json_response(asdict(response))
 
     async def show_entry(self, request: web.Request) -> web.Response:
         return web.json_response(self.node.handle_show_entry())

@@ -44,6 +44,7 @@ class AppendEntriesRequest:
 class AppendEntriesResponse:
     term: int
     success: bool
+    conflict_index: int | None = None
 
 # =====
 # Rest
@@ -66,4 +67,6 @@ class AddEntry:
 @dataclass
 class AddEntryResponse:
     status: StatusCommand
+    index: int | None = None
+    leader_id: int | None = None
     
