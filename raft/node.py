@@ -42,6 +42,9 @@ class Node:
     match_index: dict[int, int]
     pending_entries: dict[int, asyncio.Future[AddEntryResponse]]
 
+    # step 3
+    kv: dict[str, Any]
+
     def __init__(self, config: Config, peerClient: HttpPeerClient) -> None:
         self.config = config
         self.id = config.node_id
@@ -68,6 +71,8 @@ class Node:
         self.next_index: dict[int, int] = {}
         self.match_index: dict[int, int] = {}
         self.pending_entries: dict[int, asyncio.Future[AddEntryResponse]] = {}
+
+        self.kv: dict[str, Any] = {}
 
     def start(self) -> None:
         self.current_term = 0
@@ -310,6 +315,14 @@ class Node:
         for peer in self.peers:
             self.next_index[peer] = last_index + 1
             self.match_index[peer] = 0
+
+        # Запись текущего term позволяет закоммитить и более старые записи.
+        # Для state machine это пустая операция, в клиентский /log она не попадает.
+        self.log.append(LogEntry(
+            term=self.current_term,
+            command={"op": "noop"},
+        ))
+        self.check_commit()
         self.send_heartbeats()
 
     def send_heartbeats(self) -> None:
@@ -407,6 +420,7 @@ class Node:
                 entry.term,
                 entry.command,
             )
+            self.apply_entry(entry.command)
 
             future = self.pending_entries.pop(self.last_applied, None)
             if future is not None and not future.done():
@@ -414,6 +428,33 @@ class Node:
                     StatusCommand.OK,
                     index=self.last_applied,
                 ))
+
+    def apply_entry(self, command: str | dict[str, Any]) -> None:
+
+        if not isinstance(command, dict):
+            return
+
+        op = command.get("op")
+        if op == "noop":
+            return
+        if op == "set":
+            self.kv[command["key"]] = command["value"]
+            return
+        raise ValueError(f"unknown state machine command: {op!r}")
+
+    def handle_get_query(self, key: str) -> dict[str, Any]:
+        return {"key": key, "value": self.kv.get(key)}
+
+    def handle_get_log(self) -> list[dict[str, Any]]:
+        result = []
+        for entry in self.log:
+            command = entry.command
+            if isinstance(command, dict) and command.get("op") == "set":
+                result.append({
+                    "key": command["key"],
+                    "value": command["value"],
+                })
+        return result
 
     def reject_pending_entries(self) -> None:
         pending_entries = self.pending_entries

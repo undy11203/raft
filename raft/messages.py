@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 # =====
 # RPC
@@ -8,7 +9,7 @@ from enum import StrEnum
 @dataclass
 class LogEntry:
     term: int
-    command: str
+    command: str | dict[str, Any]
 
 
 @dataclass
@@ -62,7 +63,7 @@ class Status:
 
 @dataclass
 class AddEntry:
-    command: str
+    command: str | dict[str, Any]
 
 @dataclass
 class AddEntryResponse:
