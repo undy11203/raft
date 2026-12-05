@@ -268,7 +268,7 @@ class Node:
 
     async def send_request_vote(self, peer_id: int, req: RequestVoteRequest) -> None:
         resp = await self.peerClient.request_vote(peer_id, req)
-        log.info("request_vote: %d, %s", peer_id, req)
+        log.debug("request_vote: %d, %s", peer_id, req)
         if resp is not None:
             self.handle_request_vote_response(peer_id, req, resp)
         else:
@@ -319,7 +319,7 @@ class Node:
         for peer_id in self.peers:
             req = self.make_append_entries_request(peer_id)
             self.spawn(self.send_append_entries(peer_id, req))
-        log.info("send heartbeat: %s", sorted(self.peers))
+        log.debug("send heartbeat: %s", sorted(self.peers))
         self.heartbeat_timer = self.loop.call_later(self.config.heartbeat_interval,
                                                     self.send_heartbeats)
 
