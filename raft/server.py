@@ -5,8 +5,8 @@ from typing import Any, Callable
 
 from aiohttp import web
 
-from raft.messages import AddEntry, AppendEntriesRequest, RequestVoteRequest
-from raft.node import Node
+from raft.messages import AddEntry, AppendEntriesRequest, RequestVoteRequest, StatusCommand
+from raft.node import Node, Role
 
 
 class HttpServer:
@@ -79,13 +79,6 @@ class HttpServer:
                 "string_type",
                 key,
             )
-        if not self.is_valid_client_value(value):
-            raise self.client_validation_error(
-                ["body", "value"],
-                "Value must be a string, number, array, object or null",
-                "value_type",
-                value,
-            )
 
         req = AddEntry(command={
             "op": "set",
@@ -95,12 +88,13 @@ class HttpServer:
         try:
             response = await self.node.handle_add_entry(req)
         except TimeoutError:
-            return web.json_response({
-                "status": "not ok",
-                "index": None,
-                "leader_id": self.node.leader_id,
-            })
-        return web.json_response(asdict(response))
+            return self.client_error(503, "apply_timeout")
+
+        if response.status == StatusCommand.OK:
+            return web.json_response({"leader_log_index": response.index})
+        if response.index is not None:
+            return self.client_error(409, "entry_lost")
+        return self.not_leader_response(request, response.leader_id)
 
     async def get_query(self, request: web.Request) -> web.Response:
         key = request.query.get("key")
@@ -111,8 +105,31 @@ class HttpServer:
                 "missing" if key is None else "string_too_short",
                 key,
             )
+        if self.node.role != Role.LEADER:
+            return self.not_leader_response(request, self.node.leader_id)
+        if key not in self.node.kv:
+            return self.client_error(404, "not_found")
 
         return web.json_response(self.node.handle_get_query(key))
+
+    def not_leader_response(
+        self,
+        request: web.Request,
+        leader_id: int | None,
+    ) -> web.Response:
+        if leader_id is None:
+            return self.client_error(503, "leader_unknown")
+
+        address = self.node.peers.get(leader_id)
+        if address is None:
+            return self.client_error(503, "leader_unknown")
+
+        location = f"http://{address}{request.rel_url}"
+        return web.Response(status=307, headers={"Location": location})
+
+    @staticmethod
+    def client_error(status: int, error: str) -> web.Response:
+        return web.json_response({"error": error}, status=status)
 
     async def get_log(self, request: web.Request) -> web.Response:
         return web.json_response(self.node.handle_get_log())
@@ -135,12 +152,6 @@ class HttpServer:
                 data,
             )
         return data
-
-    @staticmethod
-    def is_valid_client_value(value: Any) -> bool:
-        if value is None or isinstance(value, (str, list, dict)):
-            return True
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
 
     @staticmethod
     def client_validation_error(

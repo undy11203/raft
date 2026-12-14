@@ -7,7 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-API_PATHS = {"/query", "/log"}
 SWAGGER_HTML = """<!doctype html>
 <html lang="ru">
 <head>
@@ -54,13 +53,13 @@ class SwaggerHandler(BaseHTTPRequestHandler):
             self.send_body(200, SWAGGER_HTML.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/client_openapi.json":
             self.send_json(200, self.server.spec)
-        elif path in API_PATHS:
+        elif path in self.server.spec["paths"]:
             self.proxy()
         else:
             self.send_json(404, {"detail": "Not found"})
 
     def do_POST(self) -> None:
-        if urllib.parse.urlsplit(self.path).path == "/query":
+        if urllib.parse.urlsplit(self.path).path in self.server.spec["paths"]:
             self.proxy()
         else:
             self.send_json(404, {"detail": "Not found"})
@@ -115,7 +114,7 @@ def main() -> None:
     parser.add_argument("--api-url", default="http://127.0.0.1:8001")
     args = parser.parse_args()
 
-    spec = json.loads((ROOT / "client_openapi.json").read_text(encoding="utf-8"))
+    spec = json.loads((ROOT / "openapi_lock.json").read_text(encoding="utf-8"))
     spec["servers"] = [{"url": "/"}]
 
     server = SwaggerServer((args.host, args.port), SwaggerHandler)
