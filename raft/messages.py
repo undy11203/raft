@@ -99,4 +99,4 @@ class AddEntryResponse:
     status: StatusCommand
     index: int | None = None
     leader_id: int | None = None
-    
+    result: dict[str, Any] | None = None

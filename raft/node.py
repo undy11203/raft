@@ -45,6 +45,11 @@ class Node:
     # step 3
     kv: dict[str, Any]
 
+    # step 4
+    leases: dict[str, dict[str, Any]]
+    retired_owners: dict[str, set[str]]
+    leader_ready: bool
+
     def __init__(self, config: Config, peerClient: HttpPeerClient) -> None:
         self.config = config
         self.id = config.node_id
@@ -74,6 +79,12 @@ class Node:
         self.pending_entries: dict[int, asyncio.Future[AddEntryResponse]] = {}
 
         self.kv: dict[str, Any] = {}
+
+        # Lease state тоже является частью state machine. requested_at приходит
+        # в Raft-команде, поэтому apply не зависит от локальных часов узла.
+        self.leases: dict[str, dict[str, Any]] = {}
+        self.retired_owners: dict[str, set[str]] = {}
+        self.leader_ready = False
 
     def start(self) -> None:
         self.current_term = 0
@@ -202,6 +213,7 @@ class Node:
             self.pending_entries.pop(index, None)
 
     def become_follower(self, term: int):
+        self.leader_ready = False
         if term > self.current_term:
             self.current_term = term
             self.voted_for = None
@@ -217,6 +229,7 @@ class Node:
         log.debug("%s: %s", self.current_term, self.role)
 
     def become_candidate(self):
+        self.leader_ready = False
         old_role = self.role
         self.role = Role.CANDIDATE
         self.current_term += 1
@@ -304,6 +317,7 @@ class Node:
             self.become_leader()
 
     def become_leader(self) -> None:
+        self.leader_ready = False
         self.role = Role.LEADER
         self.leader_id = self.id
         self.cancel_election_timer()
@@ -414,27 +428,123 @@ class Node:
                 self.last_applied,
                 entry.term
             )
-            self.apply_entry(entry.command)
+            result = self.apply_entry(entry.command)
+
+            # NoOp — барьер: новый лидер применил все предшествующие записи
+            # и только теперь может принимать команды аренды.
+            if (
+                self.role == Role.LEADER
+                and entry.term == self.current_term
+                and isinstance(entry.command, dict)
+                and entry.command.get("op") == "noop"
+            ):
+                self.leader_ready = True
 
             future = self.pending_entries.pop(self.last_applied, None)
             if future is not None and not future.done():
                 future.set_result(AddEntryResponse(
                     StatusCommand.OK,
                     index=self.last_applied,
+                    result=result,
                 ))
 
-    def apply_entry(self, command: str | dict[str, Any]) -> None:
-
+    def apply_entry(self, command: str | dict[str, Any]) -> dict[str, Any] | None:
         if not isinstance(command, dict):
-            return
+            return None
 
         op = command.get("op")
         if op == "noop":
-            return
+            return None
         if op == "set":
             self.kv[command["key"]] = command["value"]
-            return
+            return None
+        if op == "cas":
+            return self.apply_cas(command)
+        if op == "lock":
+            return self.apply_lock(command)
+        if op == "release":
+            return self.apply_release(command)
         raise ValueError(f"unknown state machine command: {op!r}")
+
+    def apply_cas(self, command: dict[str, Any]) -> dict[str, Any]:
+        key = command["key"]
+        if key not in self.kv:
+            return {"outcome": "not_found"}
+        if not self.json_equal(self.kv[key], command["expected"]):
+            return {"outcome": "mismatch"}
+
+        self.kv[key] = command["new"]
+        return {"outcome": "ok"}
+
+    @staticmethod
+    def json_equal(left: Any, right: Any) -> bool:
+        # В Python True == 1, а по контракту логические значения и числа различны.
+        if isinstance(left, bool) or isinstance(right, bool):
+            return type(left) is type(right) and left == right
+        if left is None or right is None:
+            return left is right
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+            return left == right
+        if isinstance(left, str) and isinstance(right, str):
+            return left == right
+        if isinstance(left, list) and isinstance(right, list):
+            return (
+                len(left) == len(right)
+                and all(Node.json_equal(a, b) for a, b in zip(left, right))
+            )
+        if isinstance(left, dict) and isinstance(right, dict):
+            return (
+                left.keys() == right.keys()
+                and all(Node.json_equal(left[key], right[key]) for key in left)
+            )
+        return False
+
+    def active_lease(self, key: str, now: float) -> dict[str, Any] | None:
+        lease = self.leases.get(key)
+        if lease is not None and lease["expires_at"] <= now:
+            self.retired_owners.setdefault(key, set()).add(lease["owner_id"])
+            del self.leases[key]
+            return None
+        return lease
+
+    def apply_lock(self, command: dict[str, Any]) -> dict[str, Any]:
+        key = command["key"]
+        owner = command["owner_id"]
+        now = command["requested_at"]
+        lease = self.active_lease(key, now)
+        retired = self.retired_owners.setdefault(key, set())
+
+        if owner in retired:
+            return {"outcome": "owner_retired"}
+        if lease is not None and lease["owner_id"] != owner:
+            return {"outcome": "lease_held"}
+
+        if lease is None:
+            self.leases[key] = {
+                "owner_id": owner,
+                "expires_at": now + command["ttl"],
+            }
+        else:
+            # Повторный /lock действующего владельца — продление аренды.
+            lease["expires_at"] = now + command["ttl"]
+        return {"outcome": "ok"}
+
+    def apply_release(self, command: dict[str, Any]) -> dict[str, Any]:
+        key = command["key"]
+        owner = command["owner_id"]
+        lease = self.active_lease(key, command["requested_at"])
+        retired = self.retired_owners.setdefault(key, set())
+
+        if lease is None:
+            return {"outcome": "owner_retired"}
+        if lease["owner_id"] != owner:
+            if owner in retired:
+                return {"outcome": "lease_changed"}
+            return {"outcome": "owner_retired"}
+
+        del self.leases[key]
+        retired.add(owner)
+        return {"outcome": "ok"}
 
     def handle_get_query(self, key: str) -> dict[str, Any]:
         return {"key": key, "value": self.kv.get(key)}

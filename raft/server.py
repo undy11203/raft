@@ -1,11 +1,14 @@
 
 import json
+import math
+import time
+from dataclasses import asdict
 from typing import Any, Callable
 
 from aiohttp import web
 
 from raft import append_stream
-from raft.messages import AddEntry, AppendEntriesRequest, RequestVoteRequest, StatusCommand
+from raft.messages import AddEntry, AddEntryResponse, AppendEntriesRequest, RequestVoteRequest, StatusCommand
 from raft.node import Node, Role
 
 
@@ -29,6 +32,9 @@ class HttpServer:
             web.get("/show-log", self.show_entry),
             web.post("/query", self.post_query),
             web.get("/query", self.get_query),
+            web.post("/cas", self.post_cas),
+            web.post("/lock", self.post_lock),
+            web.post("/release", self.post_release),
             web.get("/log", self.get_log),
 
         ])
@@ -89,16 +95,136 @@ class HttpServer:
             "key": key,
             "value": value,
         })
+        response = await self.apply_client_command(request, req.command)
+        if isinstance(response, web.Response):
+            return response
+        return web.json_response({"leader_log_index": response.index})
+
+    async def post_cas(self, request: web.Request) -> web.Response:
+        data = await self.read_client_json(request)
+        self.require_fields(data, ("key", "expected", "new"))
+
+        key = data["key"]
+        if not isinstance(key, str):
+            raise self.client_validation_error(
+                ["body", "key"],
+                "Key must be a string",
+                "string_type",
+                key,
+            )
+
+        response = await self.apply_client_command(request, {
+            "op": "cas",
+            "key": key,
+            "expected": data["expected"],
+            "new": data["new"],
+        })
+        if isinstance(response, web.Response):
+            return response
+
+        outcome = response.result["outcome"]
+        if outcome == "not_found":
+            return self.client_error(404, "not_found")
+        if outcome == "mismatch":
+            return self.client_error(412, "mismatch")
+        return web.json_response({"leader_log_index": response.index})
+
+    async def post_lock(self, request: web.Request) -> web.Response:
+        data = await self.read_client_json(request)
+        self.require_fields(data, ("key", "owner_id", "ttl"))
+        key = self.require_nonempty_string(data, "key")
+        owner = self.require_nonempty_string(data, "owner_id")
+
+        ttl = data["ttl"]
+        if (
+            isinstance(ttl, bool)
+            or not isinstance(ttl, (int, float))
+            or not math.isfinite(ttl)
+            or not 0 < ttl <= 86400
+        ):
+            raise self.client_validation_error(
+                ["body", "ttl"],
+                "TTL must be a number in (0, 86400]",
+                "value_error",
+                ttl,
+            )
+
+        if self.node.role == Role.LEADER and not self.node.leader_ready:
+            return self.client_error(503, "leader_not_ready")
+
+        response = await self.apply_client_command(request, {
+            "op": "lock",
+            "key": key,
+            "owner_id": owner,
+            "ttl": ttl,
+            "requested_at": time.time(),
+        })
+        if isinstance(response, web.Response):
+            return response
+
+        outcome = response.result["outcome"]
+        if outcome != "ok":
+            return self.client_error(412, outcome)
+        return web.json_response({"leader_log_index": response.index})
+
+    async def post_release(self, request: web.Request) -> web.Response:
+        data = await self.read_client_json(request)
+        self.require_fields(data, ("key", "owner_id"))
+        key = self.require_nonempty_string(data, "key")
+        owner = self.require_nonempty_string(data, "owner_id")
+
+        if self.node.role == Role.LEADER and not self.node.leader_ready:
+            return self.client_error(503, "leader_not_ready")
+
+        response = await self.apply_client_command(request, {
+            "op": "release",
+            "key": key,
+            "owner_id": owner,
+            "requested_at": time.time(),
+        })
+        if isinstance(response, web.Response):
+            return response
+
+        outcome = response.result["outcome"]
+        if outcome != "ok":
+            return self.client_error(412, outcome)
+        return web.json_response({"leader_log_index": response.index})
+
+    async def apply_client_command(
+        self,
+        request: web.Request,
+        command: dict[str, Any],
+    ) -> AddEntryResponse | web.Response:
         try:
-            response = await self.node.handle_add_entry(req)
+            response = await self.node.handle_add_entry(AddEntry(command=command))
         except TimeoutError:
             return self.client_error(503, "apply_timeout")
 
         if response.status == StatusCommand.OK:
-            return web.json_response({"leader_log_index": response.index})
+            return response
         if response.index is not None:
             return self.client_error(409, "entry_lost")
         return self.not_leader_response(request, response.leader_id)
+
+    def require_fields(self, data: dict[str, Any], fields: tuple[str, ...]) -> None:
+        for field in fields:
+            if field not in data:
+                raise self.client_validation_error(
+                    ["body", field],
+                    "Field required",
+                    "missing",
+                )
+
+    def require_nonempty_string(self, data: dict[str, Any], field: str) -> str:
+        value = data[field]
+        if not isinstance(value, str) or not value:
+            raise self.client_validation_error(
+                ["body", field],
+                "Value must be a non-empty string",
+                "string_type",
+                value,
+            )
+        return value
 
     async def get_query(self, request: web.Request) -> web.Response:
         key = request.query.get("key")
