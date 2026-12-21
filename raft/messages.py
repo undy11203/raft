@@ -1,15 +1,31 @@
+import json
+import re
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cached_property
 from typing import Any
+
+from aiohttp.payload import JsonPayload
 
 # =====
 # RPC
 # =====
 
+def _dumps(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if text.isascii():
+        return text
+    # Экранируем только одиночные суррогаты, которые нельзя передать в UTF-8.
+    return re.sub(r"[\ud800-\udfff]", lambda m: json.dumps(m[0])[1:-1], text)
+
+
 @dataclass
 class LogEntry:
     term: int
     command: str | dict[str, Any]
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"term": self.term, "command": self.command}
 
 
 @dataclass
@@ -40,6 +56,19 @@ class AppendEntriesRequest:
             LogEntry(**entry) if isinstance(entry, dict) else entry
             for entry in self.entries
         ]
+
+    @cached_property
+    def frames(self) -> list[bytes]:
+        return []
+
+    @cached_property
+    def body(self) -> JsonPayload:
+        data = dict(term=self.term, leader_id=self.leader_id,
+                    prev_log_index=self.prev_log_index, prev_log_term=self.prev_log_term,
+                    leader_commit=self.leader_commit,
+                    entries=[entry.to_wire() for entry in self.entries])
+        return JsonPayload(data, dumps=_dumps)
+
 
 @dataclass
 class AppendEntriesResponse:

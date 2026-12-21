@@ -70,6 +70,7 @@ class Node:
 
         self.next_index: dict[int, int] = {}
         self.match_index: dict[int, int] = {}
+        self.entries_in_flight: dict[int, AppendEntriesRequest] = {}
         self.pending_entries: dict[int, asyncio.Future[AddEntryResponse]] = {}
 
         self.kv: dict[str, Any] = {}
@@ -120,7 +121,8 @@ class Node:
                       self.current_term, req.leader_id, req.term)
             return AppendEntriesResponse(term=self.current_term, success=False)
 
-        print(req)
+        # print(req)
+        print(f"entries_empty={not req.entries}, entries_count={len(req.entries)}")
         
         self.become_follower(req.term)
 
@@ -163,14 +165,9 @@ class Node:
 
             self.log.append(entry)
 
-        if req.leader_commit > self.commit_index:
-            last_index_in_request = (
-                req.prev_log_index + len(req.entries)
-            )
-            self.commit_index = min(
-                req.leader_commit,
-                last_index_in_request,
-            )
+        confirmed = min(req.leader_commit, req.prev_log_index + len(req.entries))
+        if confirmed > self.commit_index:
+            self.commit_index = confirmed
             self.apply_committed_entries()
 
         return AppendEntriesResponse(term=self.current_term, success=True)
@@ -211,6 +208,7 @@ class Node:
             self.leader_id = None 
         if self.role == Role.LEADER:
             self.cancel_heartbeat_timer()
+            self.entries_in_flight.clear()
             self.reset_election_timer()
             self.reject_pending_entries()
         self.role = Role.FOLLOWER
@@ -316,8 +314,6 @@ class Node:
             self.next_index[peer] = last_index + 1
             self.match_index[peer] = 0
 
-        # Запись текущего term позволяет закоммитить и более старые записи.
-        # Для state machine это пустая операция, в клиентский /log она не попадает.
         self.log.append(LogEntry(
             term=self.current_term,
             command={"op": "noop"},
@@ -329,22 +325,27 @@ class Node:
         if self.role != Role.LEADER:
             return
         log.debug("-> heartbeat to %s, term %d", sorted(self.peers), self.current_term)
+        requests: dict[tuple[int, bool], AppendEntriesRequest] = {}
         for peer_id in self.peers:
-            req = self.make_append_entries_request(peer_id)
+            key = (self.next_index[peer_id], peer_id in self.entries_in_flight)
+            if key not in requests:
+                requests[key] = self.make_append_entries_request(peer_id)
+            req = requests[key]
+            if req.entries:
+                self.entries_in_flight[peer_id] = req
             self.spawn(self.send_append_entries(peer_id, req))
         log.info("send heartbeat: %s", sorted(self.peers))
         self.heartbeat_timer = self.loop.call_later(self.config.heartbeat_interval,
                                                     self.send_heartbeats)
 
     async def send_append_entries(self, peer_id: int, req: AppendEntriesRequest) -> None:
-        resp = await self.peerClient.append_entries(peer_id, req)
+        try:
+            resp = await self.peerClient.append_entries(peer_id, req)
+        finally:
+            if self.entries_in_flight.get(peer_id) is req:
+                del self.entries_in_flight[peer_id]
         if resp is None:
             log.debug("AppendEntries to %d: no response", peer_id)
-            return
-        if resp.term > self.current_term:
-            log.debug("term %d: higher term %d from %d, stepping down",
-                      self.current_term, resp.term, peer_id)
-            self.become_follower(resp.term)
             return
         self.handle_append_entries_response(peer_id, req, resp)
 
@@ -375,17 +376,11 @@ class Node:
             self.check_commit()
             return
 
-        if resp.conflict_index is not None:
-            self.next_index[peer_id] = min(
-                self.next_index[peer_id],
-                max(1, resp.conflict_index),
-            )
-        else:
-            self.next_index[peer_id] = max(
-                1,
-                self.next_index[peer_id] - 1,
-            )
-        # Следующий запрос отправит регулярный heartbeat с новым next_index.
+        if req.prev_log_index + 1 != self.next_index[peer_id]:
+            return
+        retry_from = resp.conflict_index if resp.conflict_index is not None else req.prev_log_index
+        self.next_index[peer_id] = max(1, min(self.next_index[peer_id], retry_from))
+        self.match_index[peer_id] = min(self.match_index[peer_id], self.next_index[peer_id] - 1)
 
     def check_commit(self) -> None:
         cluster_size = len(self.peers) + 1
@@ -415,10 +410,9 @@ class Node:
             entry = self.log[self.last_applied - 1]
 
             log.info(
-                "apply index=%d term=%d command=%s",
+                "apply index=%d term=%d",
                 self.last_applied,
-                entry.term,
-                entry.command,
+                entry.term
             )
             self.apply_entry(entry.command)
 
@@ -477,14 +471,15 @@ class Node:
     ) -> AppendEntriesRequest:
         next_i = self.next_index[peer_id]
         prev_log_index = next_i - 1
+        entries = [] if peer_id in self.entries_in_flight else self.log[next_i - 1:]
 
         return AppendEntriesRequest(
             term=self.current_term,
             leader_id=self.id,
             prev_log_index=prev_log_index,
             prev_log_term=self.term_at(prev_log_index),
-            entries=self.log[next_i - 1:],
-            leader_commit=self.commit_index,
+            entries=entries,
+            leader_commit=min(self.commit_index, prev_log_index + len(entries)),
         )
 
     def handle_show_entry(self):

@@ -24,7 +24,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
                         help="остальные узлы кластера, например 2=127.0.0.1:8002 3=127.0.0.1:8003")
     parser.add_argument("--data-dir", type=Path,
                         help="папка для данных (по умолчанию data/node<ID>)")
-    parser.add_argument("--election-timeout", type=int, nargs=2, default=[150, 300],
+    parser.add_argument("--election-timeout", type=int, nargs=2, default=[500, 1000],
                         metavar=("MIN_MS", "MAX_MS"), help="Временной диапозон выбора лидера")
     parser.add_argument("--heartbeat", type=int, default=50, metavar="MS", help="Частота проверки связи")
     parser.add_argument("--rpc-timeout", type=int, default=100, metavar="MS", help="Через сколько решать что узел упал")

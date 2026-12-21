@@ -1,10 +1,10 @@
 
 import json
-from dataclasses import asdict
 from typing import Any, Callable
 
 from aiohttp import web
 
+from raft import append_stream
 from raft.messages import AddEntry, AppendEntriesRequest, RequestVoteRequest, StatusCommand
 from raft.node import Node, Role
 
@@ -43,11 +43,15 @@ class HttpServer:
 
     async def request_vote(self, request: web.Request) -> web.Response:
         req = await self.read_message(request, RequestVoteRequest)
-        return web.json_response(asdict(self.node.handle_request_vote(req)))
+        return web.json_response(vars(self.node.handle_request_vote(req)))
 
     async def append_entries(self, request: web.Request) -> web.Response:
-        req = await self.read_message(request, AppendEntriesRequest)
-        return web.json_response(asdict(self.node.handle_append_entries(req)))
+        if request.content_type == append_stream.CONTENT_TYPE:
+            req = await append_stream.decode(request)
+        else:
+            req = await self.read_message(request, AppendEntriesRequest)
+        # Recheck the term and prefix after all awaits, including concurrent heartbeats.
+        return web.json_response(vars(self.node.handle_append_entries(req)))
 
     async def add_entry(self, request: web.Request) -> web.Response:
         req = await self.read_message(request, AddEntry)
@@ -57,7 +61,7 @@ class HttpServer:
             raise web.HTTPGatewayTimeout(
                 text="command replication timeout",
             ) from e
-        return web.json_response(asdict(response))
+        return web.json_response(vars(response))
 
     async def post_query(self, request: web.Request) -> web.Response:
         data = await self.read_client_json(request)
@@ -175,7 +179,7 @@ class HttpServer:
         return web.json_response(self.node.handle_show_entry())
 
     async def status(self, request: web.Request) -> web.Response:
-        return web.json_response(asdict(self.node.status()))
+        return web.json_response(vars(self.node.status()))
 
     async def read_message[T](self, request: web.Request, message: Callable[..., T]) -> T:
         try:
