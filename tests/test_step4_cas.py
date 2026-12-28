@@ -140,9 +140,26 @@ class StateMachineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.machine.apply_entry(release_command("B", now=105))["outcome"], "owner_retired")
         self.assertEqual(self.machine.apply_entry(release_command("A", now=105))["outcome"], "ok")
         self.assertEqual(self.machine.apply_entry(lock_command("A", now=105))["outcome"], "owner_retired")
-        self.assertEqual(self.machine.apply_entry(lock_command("B", 5, now=105))["outcome"], "ok")
-        self.assertEqual(self.machine.apply_entry(release_command("B", now=111))["outcome"], "owner_retired")
+        self.assertEqual(self.machine.apply_entry(lock_command("B", 5, now=105))["outcome"], "owner_retired")
+        self.assertEqual(self.machine.apply_entry(lock_command("D", 5, now=105))["outcome"], "ok")
+        self.assertEqual(self.machine.apply_entry(release_command("D", now=111))["outcome"], "owner_retired")
         self.assertEqual(self.machine.apply_entry(lock_command("C", now=111))["outcome"], "ok")
+
+
+    async def test_clock_and_grace_boundary(self):
+        def acquire(owner, now):
+            return self.machine.apply_entry({
+                "op": "lock", "key": "x", "owner_id": owner,
+                "now_ns": now, "ttl_ns": 1_000_000_000,
+            })["outcome"]
+
+        self.assertEqual(acquire("A", 500), "ok")
+        self.assertEqual(acquire("A", 100), "ok")
+        self.assertEqual(self.machine.leases["x"]["expires_at_ns"], 1_000_000_500)
+        self.assertEqual(acquire("B", 1_250_000_499), "lease_held")
+        self.assertEqual(acquire("B", 1_250_000_500), "ok")
+        self.assertEqual(self.machine.lease_version("x", "B"), 3)
+        self.assertEqual(acquire("A", 1_250_000_501), "owner_retired")
 
 
 class Stage4Tests(unittest.IsolatedAsyncioTestCase):
@@ -273,16 +290,16 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
         a = {"key": "resource", "owner_id": "A", "ttl": 0.3}
         b = {**a, "owner_id": "B", "ttl": 2}
         await self.post(client, "/lock", a, 200)
-        old_deadline = node.leases["resource"]["expires_at"]
+        old_deadline = node.leases["resource"]["expires_at_ns"]
 
         await self.post(client, "/lock", {**a, "ttl": 0.8}, 200)
-        deadline = node.leases["resource"]["expires_at"]
+        deadline = node.leases["resource"]["expires_at_ns"]
         self.assertGreater(deadline, old_deadline)
-        await wait_until(lambda: time.time() >= old_deadline)
+        await wait_until(lambda: time.time_ns() >= old_deadline)
         self.assertEqual(await self.post(client, "/lock", b, 412), {"error": "lease_held"})
-        self.assertEqual(node.leases["resource"]["expires_at"], deadline)
+        self.assertEqual(node.leases["resource"]["expires_at_ns"], deadline)
 
-        await wait_until(lambda: time.time() >= deadline)
+        await wait_until(lambda: time.time_ns() >= deadline)
         self.assertEqual(
             await self.post(client, "/lock", a, 412),
             {"error": "owner_retired"},
@@ -290,9 +307,42 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
         result = await self.post(client, "/lock", b, 200)
         command = node.log[result["leader_log_index"] - 1].command
         self.assertEqual(command["op"], "lock")
-        for field, value in b.items():
-            self.assertEqual(command[field], value)
+        self.assertEqual(command, {
+            "op": "lock", "key": "resource", "owner_id": "B",
+            "ttl_ns": 2_000_000_000, "now_ns": command["now_ns"],
+        })
+        self.assertIs(type(command["now_ns"]), int)
         self.assertEqual(node.leases["resource"]["owner_id"], "B")
+
+    async def test_release_racing_with_renewal(self):
+        node = await self.clustered_leader()
+        client = await self.client(node)
+        owner = {"key": "x", "owner_id": "A"}
+        node.apply_entry(lock_command("A", key="x"))
+        start = len(node.log)
+        renew = asyncio.create_task(self.post(client, "/lock", {**owner, "ttl": 10}, 200))
+        await wait_until(lambda: len(node.log) == start + 1, timeout=1)
+        release = asyncio.create_task(self.post(client, "/release", owner, 412))
+        await wait_until(lambda: len(node.log) == start + 2, timeout=1)
+        self.assertEqual(node.log[-1].command["version"], 1)
+        node.match_index[2] = len(node.log)
+        node.check_commit()
+        await renew
+        self.assertEqual(await release, {"error": "lease_changed"})
+        self.assertEqual(node.lease_version("x", "A"), 2)
+
+    async def test_cas_and_lease_log_namespaces(self):
+        node = await self.single_node()
+        client = await self.client(node)
+        owner = {"key": "x", "owner_id": "A"}
+        await self.post(client, "/query", {"key": "x", "value": 1}, 200)
+        await self.post(client, "/lock", {**owner, "ttl": 5}, 200)
+        cas = {"key": "x", "expected": 1, "new": 2}
+        await self.post(client, "/cas", cas, 200)
+        self.assertEqual(node.log[-1].command, {"op": "cas", **cas})
+        await self.post(client, "/release", owner, 200)
+        self.assertEqual(node.log[-1].command["version"], 1)
+        self.assertEqual(node.handle_get_log(), [{"key": "x", "value": 1}])
 
     async def test_validation(self):
         client = await self.client(await self.single_node())
@@ -398,8 +448,8 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
         client = await self.client(node)
         payload = {"key": "resource", "owner_id": "A", "ttl": 0.1}
         await self.post(client, "/lock", payload, 200)
-        deadline = node.leases["resource"]["expires_at"]
-        await wait_until(lambda: time.time() >= deadline)
+        deadline = node.leases["resource"]["expires_at_ns"]
+        await wait_until(lambda: time.time_ns() >= deadline)
         self.assertEqual(await self.post(client, "/release", {
             "key": "resource", "owner_id": "A",
         }, 412), {"error": "owner_retired"})
@@ -429,7 +479,7 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
         await self.post(old_client, "/lock", {
             "key": "resource", "owner_id": "A", "ttl": 2,
         }, 200)
-        old_deadline = old_leader.leases["resource"]["expires_at"]
+        old_deadline = old_leader.leases["resource"]["expires_at_ns"]
         await wait_until(lambda: all(
             node.leases.get("resource", {}).get("owner_id") == "A"
             for node in nodes.values()
@@ -440,13 +490,13 @@ class Stage4Tests(unittest.IsolatedAsyncioTestCase):
         new_leader = nodes[2]
         new_leader.become_candidate()
         await wait_until(lambda: new_leader.leader_ready, timeout=2)
-        self.assertLess(time.time(), old_deadline)
-        self.assertGreaterEqual(new_leader.leases["resource"]["expires_at"], old_deadline)
+        self.assertLess(time.time_ns(), old_deadline)
+        self.assertGreaterEqual(new_leader.leases["resource"]["expires_at_ns"], old_deadline)
 
         client = await self.client(new_leader)
         b = {"key": "resource", "owner_id": "B", "ttl": 2}
         self.assertEqual(await self.post(client, "/lock", b, 412), {"error": "lease_held"})
-        await wait_until(lambda: time.time() >= new_leader.leases["resource"]["expires_at"])
+        await wait_until(lambda: time.time_ns() >= new_leader.leases["resource"]["expires_at_ns"] + Node.LEASE_GRACE_NS)
         await self.post(client, "/lock", b, 200)
         self.assertEqual(await self.post(client, "/lock", {
             **b, "owner_id": "A",

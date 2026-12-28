@@ -260,7 +260,10 @@ class HttpServer:
         if leader_id is None:
             return self.client_error(503, "leader_unknown")
 
-        address = self.node.peers.get(leader_id)
+        peers = self.node.config.client_peers
+        if peers is None:  # Старый формат --peers без прокси.
+            peers = self.node.peers
+        address = peers.get(leader_id)
         if address is None:
             return self.client_error(503, "leader_unknown")
 

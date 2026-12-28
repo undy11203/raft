@@ -14,6 +14,7 @@ class Config:
     rpc_timeout: float
     client_timeout: float
     log_level: str = "INFO"
+    client_peers: dict[int, str] | None = None  # Прямые адреса для HTTP 307
 
 def parse_args(argv: list[str] | None = None) -> Config:
     parser = argparse.ArgumentParser(prog="Raft'овый узел", description="Один из узлов")
@@ -45,6 +46,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
         or bool(args.other_ports)
         or bool(args.peer_endpoints)
     )
+    client_peers = None
     if new_format:
         if args.self_ip is None or args.self_port is None:
             parser.error("для нового формата нужны --self-ip и --self-port")
@@ -76,6 +78,8 @@ def parse_args(argv: list[str] | None = None) -> Config:
         if set(endpoints) != set(args.other_ports):
             parser.error("--peer-endpoints должен содержать по одному адресу для каждого --other-ports")
 
+        # Все узлы на одном хосте. Toxiproxy используется только для Raft RPC.
+        client_peers = {ids[port]: f"{args.self_ip}:{port}" for port in args.other_ports}
         args.id = ids[args.self_port]
         args.host = args.bind_host or args.self_ip
         args.port = args.self_port
@@ -107,6 +111,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
         host=args.host,
         port=args.port,
         peers=peers,
+        client_peers=client_peers,
         data_dir=args.data_dir or Path("data") / f"node{args.id}",
         election_timeout=(min_ms / 1000, max_ms / 1000),
         heartbeat_interval=args.heartbeat / 1000,

@@ -117,12 +117,7 @@ class Node:
         if (req.term > self.current_term):
             self.become_follower(req.term)        
 
-        last_index = len(self.log)
-        log_is_current = (
-            (req.last_log_term, req.last_log_index)
-            >= (self.term_at(last_index), last_index)
-        )
-        can_vote = self.voted_for in (None, req.candidate_id) and log_is_current
+        can_vote = self.voted_for is None
         if can_vote:
             self.voted_for = req.candidate_id
             self.reset_election_timer()
