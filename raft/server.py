@@ -12,6 +12,11 @@ from raft.messages import AddEntry, AddEntryResponse, AppendEntriesRequest, Requ
 from raft.node import Node, Role
 
 
+def reject_json_constant(value: str) -> None:
+    # NaN и ±Infinity не входят в JSON и не должны попадать в журнал.
+    raise ValueError(value)
+
+
 class HttpServer:
     node: Node
     host: str
@@ -156,8 +161,8 @@ class HttpServer:
             "op": "lock",
             "key": key,
             "owner_id": owner,
-            "ttl": ttl,
-            "requested_at": time.time(),
+            "ttl_ns": int(ttl * 1_000_000_000),
+            "now_ns": time.time_ns(),
         })
         if isinstance(response, web.Response):
             return response
@@ -176,12 +181,17 @@ class HttpServer:
         if self.node.role == Role.LEADER and not self.node.leader_ready:
             return self.client_error(503, "leader_not_ready")
 
-        response = await self.apply_client_command(request, {
+        # Снимок версии до репликации защищает от удаления продлённой аренды.
+        version = self.node.lease_version(key, owner)
+        command = {
             "op": "release",
             "key": key,
             "owner_id": owner,
-            "requested_at": time.time(),
-        })
+            "now_ns": time.time_ns(),
+        }
+        if version:
+            command["version"] = version
+        response = await self.apply_client_command(request, command)
         if isinstance(response, web.Response):
             return response
 
@@ -266,7 +276,9 @@ class HttpServer:
 
     async def read_client_json(self, request: web.Request) -> dict[str, Any]:
         try:
-            data = await request.json()
+            data = await request.json(
+                loads=lambda raw: json.loads(raw, parse_constant=reject_json_constant),
+            )
         except ValueError as e:
             raise self.client_validation_error(
                 ["body"],

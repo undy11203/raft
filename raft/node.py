@@ -19,6 +19,7 @@ class Role(StrEnum):
     LEADER = "leader"
 
 class Node:
+    LEASE_GRACE_NS = 250_000_000
     #step 1
     config: Config
     id: int
@@ -80,8 +81,10 @@ class Node:
 
         self.kv: dict[str, Any] = {}
 
-        # Lease state тоже является частью state machine. requested_at приходит
+        # Lease state тоже является частью state machine. now_ns приходит
         # в Raft-команде, поэтому apply не зависит от локальных часов узла.
+        self.lease_clock_ns = 0
+        self.lease_versions: dict[str, int] = {}
         self.leases: dict[str, dict[str, Any]] = {}
         self.retired_owners: dict[str, set[str]] = {}
         self.leader_ready = False
@@ -504,51 +507,69 @@ class Node:
             )
         return False
 
-    def active_lease(self, key: str, now: float) -> dict[str, Any] | None:
+    def lease_time_ns(self, command: dict[str, Any]) -> int:
+        # Старые записи содержат время в секундах. Часы реплик не читаем.
+        now = (command["now_ns"] if "now_ns" in command
+               else int(command["requested_at"] * 1_000_000_000))
+        self.lease_clock_ns = max(self.lease_clock_ns, now)
+        return self.lease_clock_ns
+
+    def lease_version(self, key: str, owner: str) -> int:
         lease = self.leases.get(key)
-        if lease is not None and lease["expires_at"] <= now:
-            self.retired_owners.setdefault(key, set()).add(lease["owner_id"])
-            del self.leases[key]
-            return None
-        return lease
+        if lease is not None and lease["owner_id"] == owner:
+            return lease["version"]
+        return 0
+
+    def end_lease(self, key: str) -> None:
+        lease = self.leases.pop(key)
+        self.retired_owners.setdefault(key, set()).add(lease["owner_id"])
 
     def apply_lock(self, command: dict[str, Any]) -> dict[str, Any]:
         key = command["key"]
         owner = command["owner_id"]
-        now = command["requested_at"]
-        lease = self.active_lease(key, now)
-        retired = self.retired_owners.setdefault(key, set())
+        now = self.lease_time_ns(command)
+        lease = self.leases.get(key)
 
-        if owner in retired:
+        if lease is not None and lease["owner_id"] == owner:
+            if now >= lease["expires_at_ns"]:
+                self.end_lease(key)
+                return {"outcome": "owner_retired"}
+        elif owner in self.retired_owners.get(key, ()):
             return {"outcome": "owner_retired"}
-        if lease is not None and lease["owner_id"] != owner:
-            return {"outcome": "lease_held"}
+        elif lease is not None:
+            # Запас на расхождение часов при смене лидера.
+            if now < lease["expires_at_ns"] + self.LEASE_GRACE_NS:
+                return {"outcome": "lease_held"}
+            self.end_lease(key)
 
-        if lease is None:
-            self.leases[key] = {
-                "owner_id": owner,
-                "expires_at": now + command["ttl"],
-            }
-        else:
-            # Повторный /lock действующего владельца — продление аренды.
-            lease["expires_at"] = now + command["ttl"]
+        ttl = (command["ttl_ns"] if "ttl_ns" in command
+               else int(command["ttl"] * 1_000_000_000))
+        version = self.lease_versions.get(key, 0) + 1
+        self.lease_versions[key] = version
+        self.leases[key] = {
+            "owner_id": owner,
+            "expires_at_ns": now + ttl,
+            "version": version,
+        }
         return {"outcome": "ok"}
 
     def apply_release(self, command: dict[str, Any]) -> dict[str, Any]:
         key = command["key"]
         owner = command["owner_id"]
-        lease = self.active_lease(key, command["requested_at"])
-        retired = self.retired_owners.setdefault(key, set())
+        now = self.lease_time_ns(command)
+        lease = self.leases.get(key)
 
-        if lease is None:
+        if lease is None or lease["owner_id"] != owner:
+            self.retired_owners.setdefault(key, set()).add(owner)
             return {"outcome": "owner_retired"}
-        if lease["owner_id"] != owner:
-            if owner in retired:
-                return {"outcome": "lease_changed"}
+        if now >= lease["expires_at_ns"]:
+            self.end_lease(key)
             return {"outcome": "owner_retired"}
+        version = command.get("version", 0)
+        if version and version != lease["version"]:
+            return {"outcome": "lease_changed"}
 
-        del self.leases[key]
-        retired.add(owner)
+        self.end_lease(key)
         return {"outcome": "ok"}
 
     def handle_get_query(self, key: str) -> dict[str, Any]:
