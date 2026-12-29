@@ -30,11 +30,11 @@ def parse_args(argv: list[str] | None = None) -> Config:
     parser.add_argument("--peer-endpoints", nargs="*", default=[], metavar="PORT=HOST:PORT")
     parser.add_argument("--data-dir", type=Path,
                         help="папка для данных (по умолчанию data/node<ID>)")
-    parser.add_argument("--election-timeout", type=int, nargs=2, default=[500, 1000],
+    parser.add_argument("--election-timeout", type=int, nargs=2, default=None,
                         metavar=("MIN_MS", "MAX_MS"), help="Временной диапозон выбора лидера")
     parser.add_argument("--heartbeat", type=int, default=50, metavar="MS", help="Частота проверки связи")
-    parser.add_argument("--rpc-timeout", type=int, default=100, metavar="MS", help="Через сколько решать что узел упал")
-    parser.add_argument("--client-timeout", type=int, default=2000, metavar="MS", help="Сколько ждать commit и apply клиентской команды")
+    parser.add_argument("--rpc-timeout", type=int, default=None, metavar="MS", help="Через сколько решать что узел упал")
+    parser.add_argument("--client-timeout", type=int, default=None, metavar="MS", help="Сколько ждать commit и apply клиентской команды")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING"])
 
     args = parser.parse_args(argv)
@@ -102,7 +102,13 @@ def parse_args(argv: list[str] | None = None) -> Config:
             parser.error(f"в --peers указан собственный id {peer_id}")
         peers[peer_id] = address
 
-    min_ms, max_ms = args.election_timeout
+    # У прямого запуска сохраняются прежние значения. Явные флаги имеют приоритет.
+    via_proxy = bool(args.peer_endpoints)
+    if args.rpc_timeout is None:
+        args.rpc_timeout = 22000 if via_proxy else 100
+    if args.client_timeout is None:
+        args.client_timeout = 27000 if via_proxy else 2000
+    min_ms, max_ms = args.election_timeout or ((10000, 14000) if via_proxy else (500, 1000))
     if not 0 < min_ms <= max_ms:
         parser.error("--election-timeout: нужно 0 < MIN_MS <= MAX_MS")
 

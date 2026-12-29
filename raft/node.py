@@ -77,6 +77,9 @@ class Node:
         self.next_index: dict[int, int] = {}
         self.match_index: dict[int, int] = {}
         self.entries_in_flight: dict[int, AppendEntriesRequest] = {}
+        self.heartbeats_in_flight: dict[int, AppendEntriesRequest] = {}
+        self.last_contact: dict[int, float] = {}
+        self.leader_since = 0.0
         self.pending_entries: dict[int, asyncio.Future[AddEntryResponse]] = {}
 
         self.kv: dict[str, Any] = {}
@@ -117,7 +120,12 @@ class Node:
         if (req.term > self.current_term):
             self.become_follower(req.term)        
 
-        can_vote = self.voted_for is None
+        last_index = len(self.log)
+        log_is_current = (
+            (req.last_log_term, req.last_log_index)
+            >= (self.term_at(last_index), last_index)
+        )
+        can_vote = self.voted_for in (None, req.candidate_id) and log_is_current
         if can_vote:
             self.voted_for = req.candidate_id
             self.reset_election_timer()
@@ -135,9 +143,6 @@ class Node:
                       self.current_term, req.leader_id, req.term)
             return AppendEntriesResponse(term=self.current_term, success=False)
 
-        # print(req)
-        print(f"entries_empty={not req.entries}, entries_count={len(req.entries)}")
-        
         self.become_follower(req.term)
 
         if self.leader_id != req.leader_id:
@@ -224,6 +229,7 @@ class Node:
         if self.role == Role.LEADER:
             self.cancel_heartbeat_timer()
             self.entries_in_flight.clear()
+            self.heartbeats_in_flight.clear()
             self.reset_election_timer()
             self.reject_pending_entries()
         self.role = Role.FOLLOWER
@@ -322,6 +328,8 @@ class Node:
     def become_leader(self) -> None:
         self.leader_ready = False
         self.role = Role.LEADER
+        self.leader_since = self.loop.time()
+        self.last_contact.clear()
         self.leader_id = self.id
         self.cancel_election_timer()
         log.info("term %d: became leader with votes %s",
@@ -341,6 +349,14 @@ class Node:
     def send_heartbeats(self) -> None:
         if self.role != Role.LEADER:
             return
+        # Не сохраняем лидерство бесконечно в изолированной части сети.
+        cutoff = self.loop.time() - self.config.election_timeout[0]
+        fresh = sum(t > cutoff for t in self.last_contact.values())
+        if self.leader_since <= cutoff and 2 * (1 + fresh) <= 1 + len(self.peers):
+            log.warning("term %d: lost quorum", self.current_term)
+            self.leader_id = None
+            self.become_follower(self.current_term)
+            return
         log.debug("-> heartbeat to %s, term %d", sorted(self.peers), self.current_term)
         requests: dict[tuple[int, bool], AppendEntriesRequest] = {}
         for peer_id in self.peers:
@@ -350,20 +366,30 @@ class Node:
             req = requests[key]
             if req.entries:
                 self.entries_in_flight[peer_id] = req
+            else:
+                # Отдельный heartbeat может идти параллельно с большим хвостом.
+                if peer_id in self.heartbeats_in_flight:
+                    continue
+                self.heartbeats_in_flight[peer_id] = req
             self.spawn(self.send_append_entries(peer_id, req))
-        log.info("send heartbeat: %s", sorted(self.peers))
         self.heartbeat_timer = self.loop.call_later(self.config.heartbeat_interval,
                                                     self.send_heartbeats)
 
     async def send_append_entries(self, peer_id: int, req: AppendEntriesRequest) -> None:
+        sent_at = self.loop.time()
         try:
             resp = await self.peerClient.append_entries(peer_id, req)
         finally:
             if self.entries_in_flight.get(peer_id) is req:
                 del self.entries_in_flight[peer_id]
+            if self.heartbeats_in_flight.get(peer_id) is req:
+                del self.heartbeats_in_flight[peer_id]
         if resp is None:
             log.debug("AppendEntries to %d: no response", peer_id)
             return
+        if self.role == Role.LEADER and req.term == resp.term == self.current_term:
+            # Поздний ответ старого RPC не делает контакт более свежим.
+            self.last_contact[peer_id] = max(sent_at, self.last_contact.get(peer_id, 0.0))
         self.handle_append_entries_response(peer_id, req, resp)
 
     def handle_append_entries_response(
