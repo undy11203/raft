@@ -24,6 +24,16 @@ MAX_STREAM_BYTES = 128 * 1024**2
 MAX_LINE_BYTES = 16 * 1024**2 + 4096
 
 
+def is_bulk(req: AppendEntriesRequest, threshold: int) -> bool:
+    # Оцениваем размер JSON до возможного сжатия при отправке.
+    size = 0
+    for entry in req.entries:
+        size += len(_dumps(entry.to_wire()).encode()) + 1
+        if size >= threshold:
+            return True
+    return False
+
+
 CACHE_BYTES = 16 * 1024**2
 CACHE_ENTRIES = 256
 CACHE_FROM = 64 * 1024

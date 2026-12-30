@@ -7,6 +7,7 @@ import logging
 import random
 from typing import Any, Coroutine
 
+from raft import append_stream
 from raft.config import Config
 from raft.messages import AddEntry, AddEntryResponse, AppendEntriesRequest, AppendEntriesResponse, LogEntry, RequestVoteRequest, RequestVoteResponse, Status, StatusCommand
 from raft.peer_client import HttpPeerClient
@@ -19,6 +20,10 @@ class Role(StrEnum):
     LEADER = "leader"
 
 class Node:
+    BULK_THRESHOLD = 256 * 1024
+    BULK_HEAD_START = 1.0  # максимум ожидания первой реплики, с
+    BULK_CLIENT_GRACE = 0.1  # даём клиенту начать чтение после commit, с
+    BULK_READ_GRACE = 0.25  # общая пауза после commit, если клиент читает большой ответ
     LEASE_GRACE_NS = 250_000_000
     #step 1
     config: Config
@@ -80,6 +85,9 @@ class Node:
         self.heartbeats_in_flight: dict[int, AppendEntriesRequest] = {}
         self.last_contact: dict[int, float] = {}
         self.leader_since = 0.0
+        self.preferred_peer: int | None = None
+        self.deferred_send: asyncio.Task[None] | None = None
+        self.last_bulk_read = 0.0
         self.pending_entries: dict[int, asyncio.Future[AddEntryResponse]] = {}
 
         self.kv: dict[str, Any] = {}
@@ -272,6 +280,11 @@ class Node:
             self.election_timer = None
 
     def cancel_heartbeat_timer(self) -> None:
+        if self.deferred_send is not None:
+            if self.deferred_send is not asyncio.current_task():
+                self.deferred_send.cancel()
+            self.deferred_send = None
+        self.preferred_peer = None
         if self.heartbeat_timer is not None:
             self.heartbeat_timer.cancel()
             self.heartbeat_timer = None
@@ -281,10 +294,11 @@ class Node:
             log.debug("term %d: election timeout, no leader heard (%s)", self.current_term, self.role)
             self.become_candidate()
 
-    def spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+    def spawn(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         task = self.loop.create_task(coro)
         self.tasks.add(task)
         task.add_done_callback(self.on_task_done)
+        return task
 
     def on_task_done(self, task: asyncio.Task[None]) -> None:
         self.tasks.discard(task)
@@ -358,7 +372,22 @@ class Node:
             self.become_follower(self.current_term)
             return
         log.debug("-> heartbeat to %s, term %d", sorted(self.peers), self.current_term)
+        self.heartbeat_timer = self.loop.call_later(self.config.heartbeat_interval,
+                                                    self.send_heartbeats)
+        self.dispatch_replication()
+
+    def dispatch_replication(self) -> None:
         requests: dict[tuple[int, bool], AppendEntriesRequest] = {}
+        # При разных хвостах отстающая реплика должна догонять независимо.
+        if len(self.peers) == 2 and not self.entries_in_flight:
+            a, b = self.peers
+            start = self.next_index[a]
+            if start == self.next_index[b] and start <= len(self.log):
+                req = self.make_append_entries_request(a)
+                if append_stream.is_bulk(req, self.BULK_THRESHOLD):
+                    self.start_bulk(a, b, req)
+                    return
+                requests[start, False] = req
         for peer_id in self.peers:
             key = (self.next_index[peer_id], peer_id in self.entries_in_flight)
             if key not in requests:
@@ -372,8 +401,46 @@ class Node:
                     continue
                 self.heartbeats_in_flight[peer_id] = req
             self.spawn(self.send_append_entries(peer_id, req))
-        self.heartbeat_timer = self.loop.call_later(self.config.heartbeat_interval,
-                                                    self.send_heartbeats)
+
+    def start_bulk(self, a: int, b: int, req: AppendEntriesRequest) -> None:
+        # Предпочитаем доступный узел, первым подтвердивший прошлую передачу.
+        cutoff = self.loop.time() - self.config.election_timeout[0]
+        first = self.preferred_peer
+        if first not in (a, b) or self.last_contact.get(first, 0.0) < cutoff:
+            first = max((a, b), key=lambda p: self.last_contact.get(p, 0.0))
+        second = b if first == a else a
+        # Резервируем оба канала данных. Пустые heartbeat идут независимо.
+        self.entries_in_flight[first] = req
+        self.entries_in_flight[second] = req
+        task = self.spawn(self.send_append_entries(first, req))
+        self.deferred_send = self.spawn(self.send_deferred(task, first, second, req))
+
+    async def send_deferred(self, task: asyncio.Task[None], first: int, second: int,
+                            req: AppendEntriesRequest) -> None:
+        try:
+            # wait не отменяет первую передачу при истечении времени.
+            delay = min(self.BULK_HEAD_START, self.config.client_timeout / 2)
+            done, _ = await asyncio.wait({task}, timeout=delay)
+            if self.role != Role.LEADER or self.current_term != req.term:
+                return
+            last = req.prev_log_index + len(req.entries)
+            if done and self.match_index[first] >= last:
+                # Клиент уже разблокирован. Короткая пауза перед фоновой копией.
+                task_done = self.loop.time()
+                await asyncio.sleep(self.BULK_CLIENT_GRACE)
+                # Ограничиваем паузу, даже если чтения идут непрерывно.
+                if self.last_bulk_read >= task_done:
+                    remaining = task_done + self.BULK_READ_GRACE - self.loop.time()
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+            if (self.role == Role.LEADER and self.current_term == req.term
+                    and self.entries_in_flight.get(second) is req):
+                await self.send_append_entries(second, req)
+        finally:
+            if self.entries_in_flight.get(second) is req:
+                del self.entries_in_flight[second]
+            if self.deferred_send is asyncio.current_task():
+                self.deferred_send = None
 
     async def send_append_entries(self, peer_id: int, req: AppendEntriesRequest) -> None:
         sent_at = self.loop.time()
@@ -407,6 +474,8 @@ class Node:
 
         if resp.success:
             matched = req.prev_log_index + len(req.entries)
+            if req.entries and matched > self.commit_index:
+                self.preferred_peer = peer_id
 
             self.match_index[peer_id] = max(
                 self.match_index[peer_id],

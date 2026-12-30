@@ -291,7 +291,10 @@ class HttpServer:
         if key not in self.node.kv:
             return self.client_error(404, "not_found")
 
-        return web.json_response(self.node.handle_get_query(key))
+        response = web.json_response(self.node.handle_get_query(key))
+        if (response.content_length or 0) >= self.node.BULK_THRESHOLD:
+            self.node.last_bulk_read = self.node.loop.time()
+        return response
 
     def not_leader_response(
         self,
