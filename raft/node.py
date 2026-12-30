@@ -293,7 +293,7 @@ class Node:
 
     async def send_request_vote(self, peer_id: int, req: RequestVoteRequest) -> None:
         resp = await self.peerClient.request_vote(peer_id, req)
-        log.info("request_vote: %d, %s", peer_id, req)
+        # log.info("request_vote: %d, %s", peer_id, req)
         if resp is not None:
             self.handle_request_vote_response(peer_id, req, resp)
         else:
@@ -452,11 +452,11 @@ class Node:
             self.last_applied += 1
             entry = self.log[self.last_applied - 1]
 
-            log.info(
-                "apply index=%d term=%d",
-                self.last_applied,
-                entry.term
-            )
+            # log.info(
+            #     "apply index=%d term=%d",
+            #     self.last_applied,
+            #     entry.term
+            # )
             result = self.apply_entry(entry.command)
 
             # NoOp — барьер: новый лидер применил все предшествующие записи

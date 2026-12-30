@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from dataclasses import dataclass
@@ -56,6 +57,10 @@ class AppendEntriesRequest:
             LogEntry(**entry) if isinstance(entry, dict) else entry
             for entry in self.entries
         ]
+
+    @cached_property
+    def frame_lock(self) -> asyncio.Lock:
+        return asyncio.Lock()
 
     @cached_property
     def frames(self) -> list[bytes]:

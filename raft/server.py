@@ -17,6 +17,47 @@ def reject_json_constant(value: str) -> None:
     raise ValueError(value)
 
 
+def accepts_gzip(request: web.Request) -> bool:
+    # Явное gzip;q=0 имеет приоритет над "*".
+    weights = {}
+    for header in request.headers.getall("Accept-Encoding", []):
+        for item in header.lower().split(","):
+            name, *params = item.split(";")
+            weight = 1.0
+            for param in params:
+                key, _, value = param.partition("=")
+                if key.strip() == "q":
+                    try:
+                        weight = float(value)
+                    except ValueError:
+                        weight = 0.0
+            weights[name.strip()] = weight if 0 < weight <= 1 else 0.0
+    gzip = weights.get("gzip", weights.get("*", 0.0))
+    return gzip > 0 and gzip >= weights.get("identity", 0.0)
+
+
+def enable_json_compression(request: web.Request, response: web.StreamResponse) -> None:
+    if (not isinstance(response, web.Response) or response.prepared
+            or response.content_type != "application/json"
+            or (response.content_length or 0) < 1024
+            or "Content-Encoding" in response.headers):
+        return
+    response.headers.add("Vary", "Accept-Encoding")
+    if accepts_gzip(request):
+        response.enable_compression(force=web.ContentCoding.gzip)
+
+
+@web.middleware
+async def compress_json(request, handler):
+    try:
+        response = await handler(request)
+    except web.HTTPException as error:
+        enable_json_compression(request, error)
+        raise
+    enable_json_compression(request, response)
+    return response
+
+
 class HttpServer:
     node: Node
     host: str
@@ -28,7 +69,7 @@ class HttpServer:
         self.host = host
         self.port = port
 
-        app = web.Application(client_max_size=16 * 1024**2)
+        app = web.Application(client_max_size=64 * 1024**2, middlewares=[compress_json])
         app.add_routes([
             web.post("/raft/request-vote", self.request_vote),
             web.post("/raft/append-entries", self.append_entries),
@@ -57,7 +98,7 @@ class HttpServer:
         return web.json_response(vars(self.node.handle_request_vote(req)))
 
     async def append_entries(self, request: web.Request) -> web.Response:
-        if request.content_type == append_stream.CONTENT_TYPE:
+        if request.content_type in (append_stream.NDJSON, append_stream.FRAMED):
             req = await append_stream.decode(request)
         else:
             req = await self.read_message(request, AppendEntriesRequest)

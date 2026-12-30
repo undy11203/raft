@@ -18,6 +18,7 @@ class HttpPeerClient:
 
     def __init__(self, peers: dict[int, str], timeout: float):
         self.peers = peers
+        self.frame_cache = append_stream.FrameCache()
         self.timeout = aiohttp.ClientTimeout(total=timeout)
         self.entries_timeout = aiohttp.ClientTimeout(total=max(timeout, 5.0))
         self.session: aiohttp.ClientSession | None = None
@@ -52,7 +53,7 @@ class HttpPeerClient:
                 assert self.data_session is not None
                 session = self.data_session
                 headers["Content-Type"] = append_stream.CONTENT_TYPE
-                body = append_stream.encode(req)
+                body = append_stream.encode(req, self.frame_cache)
             elif isinstance(req, AppendEntriesRequest):
                 body = req.body
             else:
